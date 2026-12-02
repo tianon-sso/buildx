@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"archive/tar"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/docker/buildx/util/gitutil"
 	"github.com/docker/buildx/util/gitutil/gittestutil"
 	"github.com/moby/buildkit/client"
+	"github.com/moby/buildkit/exporter/containerimage/exptypes"
 	"github.com/moby/buildkit/frontend/subrequests/lint"
 	"github.com/moby/buildkit/frontend/subrequests/outline"
 	"github.com/moby/buildkit/frontend/subrequests/targets"
@@ -31,6 +33,7 @@ import (
 	"github.com/moby/buildkit/util/testutil"
 	"github.com/moby/buildkit/util/testutil/integration"
 	"github.com/opencontainers/go-digest"
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -82,6 +85,7 @@ var buildTests = []func(t *testing.T, sb integration.Sandbox){
 	testBuildCheckCallOutput,
 	testBuildExtraHosts,
 	testBuildIndexAnnotationsLoadDocker,
+	testBuildIntermediateImages,
 }
 
 func testBuild(t *testing.T, sb integration.Sandbox) {
@@ -1647,6 +1651,285 @@ func testBuildIndexAnnotationsLoadDocker(t *testing.T, sb integration.Sandbox) {
 	out, err := buildCmd(sb, withArgs("--annotation", "index:foo=bar", "--provenance", "false", "--output", "type=docker", dir))
 	require.Error(t, err, out)
 	require.Contains(t, out, "index annotations not supported for single platform export")
+}
+
+func testBuildIntermediateImages(t *testing.T, sb integration.Sandbox) {
+	cases := []struct {
+		// name is used as the t.Run subtest name.
+		name string
+		// dockerfile is the Dockerfile content for this case.
+		dockerfile string
+		// expectError indicates the build is expected to fail (e.g. RUN false).
+		expectError bool
+		// expectedCmds maps intermediate step index ("0", "1", ...) to the
+		// expected command annotation value.
+		expectedCmds map[string]string
+	}{
+		{
+			name: "success",
+			dockerfile: `
+				FROM busybox:latest
+				RUN touch /step1
+				RUN touch /step2
+			`,
+			expectedCmds: map[string]string{
+				"0": "/bin/sh -c touch /step1",
+				"1": "/bin/sh -c touch /step2",
+			},
+		},
+		{
+			// step1 succeeds, step2 fails. The failing step should still
+			// produce an intermediate image so users can inspect the
+			// filesystem at failure time.
+			name: "failure",
+			dockerfile: `
+				FROM busybox:latest
+				RUN touch /step1
+				RUN false
+			`,
+			expectError: true,
+			expectedCmds: map[string]string{
+				"0": "/bin/sh -c touch /step1",
+				"1": "/bin/sh -c false",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := tmpdir(t, fstest.CreateFile("Dockerfile", []byte(tc.dockerfile), 0o600))
+
+			t.Run("docker-load", func(t *testing.T) {
+				if sb.DockerAddress() == "" {
+					t.Skip("streaming intermediate images requires a Docker daemon")
+				}
+				// Verify that intermediate-image streaming works alongside
+				// --load, including when buildkitd is running inside a
+				// container (docker-container driver). Both paths go over
+				// the gRPC session, exercising the full transport from a
+				// containerized buildkitd to the local Docker daemon.
+				tag := "buildx-test-intermediate:" + identity.NewID()
+				metaFile := filepath.Join(t.TempDir(), "meta.json")
+				out, err := buildCmd(sb, withArgs("--no-cache", "--intermediate-images", "--load", "-t="+tag, "--metadata-file="+metaFile, dir))
+				if tc.expectError {
+					require.Error(t, err, "expected build to fail")
+					_ = out
+				} else {
+					require.NoError(t, err, out)
+					t.Cleanup(func() {
+						cmd := dockerCmd(sb, withArgs("image", "rm", tag))
+						cmd.Stderr = os.Stderr
+						require.NoError(t, cmd.Run())
+					})
+					cmd := dockerCmd(sb, withArgs("image", "inspect", tag))
+					cmd.Stderr = os.Stderr
+					require.NoError(t, cmd.Run(), "final image should be present in Docker after --load")
+
+					// Verify intermediate image descriptors are reported in the
+					// metadata using the same containerimage.intermediate.descriptors
+					// key as the OCI path, and that each image is present in Docker.
+					// Skipped for Docker workers: they use Docker's embedded
+					// BuildKit which does not yet carry these changes.
+					if !isDockerWorker(sb) {
+						dt, err := os.ReadFile(metaFile)
+						require.NoError(t, err)
+						var md map[string]interface{}
+						require.NoError(t, json.Unmarshal(dt, &md))
+
+						descriptorsJSON, ok := md[exptypes.ExporterIntermediateImageDescriptorsKey].(string)
+						require.True(t, ok, "metadata should contain %q as a string",
+							exptypes.ExporterIntermediateImageDescriptorsKey)
+
+						var descs []ocispecs.Descriptor
+						require.NoError(t, json.Unmarshal([]byte(descriptorsJSON), &descs))
+						require.Equal(t, len(tc.expectedCmds), len(descs),
+							"expected one descriptor per step")
+
+						// Index descriptors by step index annotation for lookup.
+						descByIdx := make(map[string]ocispecs.Descriptor, len(descs))
+						for _, d := range descs {
+							if i, ok := d.Annotations[exptypes.ExporterIntermediateIndexKey]; ok {
+								descByIdx[i] = d
+							}
+						}
+
+						for idx, expectedCmd := range tc.expectedCmds {
+							d, ok := descByIdx[idx]
+							require.True(t, ok, "no descriptor with index annotation %q", idx)
+
+							require.Equal(t, digest.SHA256, d.Digest.Algorithm(),
+								"step %s: manifest digest should be sha256, got %q", idx, d.Digest)
+
+							configDigest := d.Annotations[exptypes.ExporterImageConfigDigestKey]
+							require.True(t, strings.HasPrefix(configDigest, "sha256:"),
+								"step %s: config digest annotation should be sha256, got %q", idx, configDigest)
+
+							require.Equal(t, expectedCmd,
+								d.Annotations[exptypes.ExporterIntermediateStepCommandKey],
+								"step %s: unexpected command annotation", idx)
+
+							// Verify the image is present in Docker. The Image ID is the
+							// config digest on the overlay2 graph driver but the manifest
+							// digest with the containerd image store, and neither backend
+							// resolves the other's, so try the config digest first and
+							// fall back to the manifest digest.
+							imageRef := configDigest
+							if err := dockerCmd(sb, withArgs("image", "inspect", imageRef)).Run(); err != nil {
+								imageRef = d.Digest.String()
+							}
+							t.Cleanup(func() {
+								cmd := dockerCmd(sb, withArgs("image", "rm", imageRef))
+								cmd.Stderr = os.Stderr
+								require.NoError(t, cmd.Run())
+							})
+							cmd := dockerCmd(sb, withArgs("image", "inspect", imageRef))
+							cmd.Stderr = os.Stderr
+							require.NoError(t, cmd.Run(),
+								"intermediate image (step %s) should be present in Docker as %s or %s",
+								idx, configDigest, d.Digest)
+						}
+					}
+				}
+			})
+
+			// Iterate over the two OCI output transports. Both produce the
+			// same manifest annotations; only the blob-reading logic differs.
+			for _, om := range []struct {
+				name      string
+				outFlag   string
+				readIndex func(*testing.T, string) ([]json.RawMessage, func(digest.Digest) []byte)
+			}{
+				{
+					name:    "oci-tar",
+					outFlag: "type=oci,dest=%s",
+					readIndex: func(t *testing.T, dest string) ([]json.RawMessage, func(digest.Digest) []byte) {
+						t.Helper()
+						f, err := os.Open(dest)
+						require.NoError(t, err)
+						t.Cleanup(func() { f.Close() })
+						var idx struct {
+							Manifests []json.RawMessage `json:"manifests"`
+						}
+						blobs := map[string][]byte{}
+						tr := tar.NewReader(f)
+						for {
+							hdr, err := tr.Next()
+							if err == io.EOF {
+								break
+							}
+							require.NoError(t, err)
+							dt, err := io.ReadAll(tr)
+							require.NoError(t, err)
+							if hdr.Name == "index.json" {
+								require.NoError(t, json.Unmarshal(dt, &idx))
+							} else {
+								blobs[hdr.Name] = dt
+							}
+						}
+						return idx.Manifests, func(dgst digest.Digest) []byte {
+							return blobs["blobs/"+dgst.Algorithm().String()+"/"+dgst.Encoded()]
+						}
+					},
+				},
+				{
+					name:    "oci-dir",
+					outFlag: "type=oci,dest=%s,tar=false",
+					readIndex: func(t *testing.T, dest string) ([]json.RawMessage, func(digest.Digest) []byte) {
+						t.Helper()
+						dt, err := os.ReadFile(filepath.Join(dest, "index.json"))
+						require.NoError(t, err)
+						var idx struct {
+							Manifests []json.RawMessage `json:"manifests"`
+						}
+						require.NoError(t, json.Unmarshal(dt, &idx))
+						return idx.Manifests, func(dgst digest.Digest) []byte {
+							dt, err := os.ReadFile(filepath.Join(dest, "blobs", dgst.Algorithm().String(), dgst.Encoded()))
+							require.NoError(t, err)
+							return dt
+						}
+					},
+				},
+			} {
+				t.Run(om.name, func(t *testing.T) {
+					// TODO: remove this skip once intermediate OCI images are
+					// supported by Docker's embedded BuildKit (i.e. once our
+					// changes ship in a Docker release). At that point this
+					// should use CheckFeatureCompat with an explicit feature
+					// flag exposed by buildkitd, as in the buildkit client tests.
+					if isDockerWorker(sb) {
+						t.Skip("docker worker uses Docker's embedded BuildKit which does not yet support intermediate OCI images")
+					}
+					// oci-tar requires a successful build: no tar archive is
+					// written when the build fails.
+					if tc.expectError && om.name == "oci-tar" {
+						t.Skip("oci-tar output is not produced when the build fails")
+					}
+					var dest string
+					if strings.Contains(om.outFlag, "tar=false") {
+						dest = t.TempDir()
+					} else {
+						dest = filepath.Join(t.TempDir(), "result.tar")
+					}
+					out, err := buildCmd(sb, withArgs(
+						"--no-cache", "--intermediate-images",
+						fmt.Sprintf("--output="+om.outFlag, dest),
+						dir,
+					))
+					if tc.expectError {
+						require.Error(t, err, "expected build to fail")
+						_ = out
+					} else {
+						require.NoError(t, err, out)
+					}
+					// Walk the OCI index manifests and assert that every
+					// expected step index appears with the correct command
+					// annotation on both the index descriptor and the manifest
+					// blob. On failure every manifest must carry an
+					// intermediate-index annotation; on success exactly one
+					// unannotated final image must be present alongside them.
+					manifests, readBlob := om.readIndex(t, dest)
+					stepsSeen := map[string]bool{}
+					finalCount := 0
+					for _, raw := range manifests {
+						var desc ocispecs.Descriptor
+						require.NoError(t, json.Unmarshal(raw, &desc))
+
+						require.NotContains(t, desc.Annotations, exptypes.ExporterConfigDigestKey,
+							"config.digest must not leak onto index descriptors")
+
+						stepIdx, ok := desc.Annotations[exptypes.ExporterIntermediateIndexKey]
+						if !ok {
+							require.False(t, tc.expectError,
+								"all manifests should be intermediate images on build failure, got unannotated manifest")
+							finalCount++
+							continue // final image — no intermediate annotation expected
+						}
+						require.False(t, stepsSeen[stepIdx], "duplicate step index %q in index", stepIdx)
+						stepsSeen[stepIdx] = true
+
+						require.Equal(t, tc.expectedCmds[stepIdx],
+							desc.Annotations[exptypes.ExporterIntermediateStepCommandKey],
+							"command annotation mismatch on index descriptor for step %q", stepIdx)
+
+						// Verify both annotations are also embedded in the manifest blob.
+						var mfst ocispecs.Manifest
+						require.NoError(t, json.Unmarshal(readBlob(desc.Digest), &mfst))
+						require.Equal(t, stepIdx, mfst.Annotations[exptypes.ExporterIntermediateIndexKey],
+							"manifest blob step annotation mismatch for step %q", stepIdx)
+						require.Equal(t, tc.expectedCmds[stepIdx],
+							mfst.Annotations[exptypes.ExporterIntermediateStepCommandKey],
+							"manifest blob command annotation mismatch for step %q", stepIdx)
+					}
+					for expected := range tc.expectedCmds {
+						require.True(t, stepsSeen[expected], "missing intermediate step index %q in index", expected)
+					}
+					if !tc.expectError {
+						require.Equal(t, 1, finalCount, "expected exactly one unannotated final image in OCI index")
+					}
+				})
+			}
+		})
+	}
 }
 
 func createTestProject(t *testing.T) string {

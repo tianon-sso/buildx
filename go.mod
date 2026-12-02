@@ -243,3 +243,5 @@ require (
 
 // restore junctions to have os.ModeSymlink flag set on Windows: https://github.com/docker/buildx/issues/3221
 godebug winsymlink=0
+
+replace github.com/moby/buildkit => github.com/tianon-sso/buildkit v0.0.0-20261202202725-07fca3e83634
